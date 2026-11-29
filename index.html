@@ -9112,7 +9112,7 @@ function purchaseLineHtml(index,row={}){
   return `<div class="purchase-line-v185" data-purchase-line="${index}">
     <label>الصنف<select id="purProduct_${index}" onchange="updatePurchaseInvoicePreview()">${purchaseProductOptions(pid)}</select></label>
     <label>الكمية<input type="number" id="purQty_${index}" value="${row.qty??''}" placeholder="0" step="0.001" min="0" inputmode="decimal" oninput="updatePurchaseInvoicePreview()"></label>
-    <label>سعر الوحدة<input type="number" id="purPrice_${index}" value="${row.price??''}" placeholder="0.00" step="0.01" min="0" inputmode="decimal" oninput="updatePurchaseInvoicePreview()"></label>
+    <label>سعر الوحدة<input type="number" id="purPrice_${index}" value="${row.price??''}" placeholder="0.00" step="0.001" min="0" inputmode="decimal" oninput="updatePurchaseInvoicePreview()"></label>
     <button type="button" class="remove-line" onclick="removePurchaseLine(${index})" title="حذف الصنف">×</button>
   </div>`;
 }
@@ -9146,15 +9146,17 @@ function removePurchaseLine(index){
   rows.splice(index,1);
   initPurchaseInvoiceRows(rows);
 }
+function purchaseMoneyRound(value){return Math.round((Number(value||0)+Number.EPSILON)*100)/100;}
+function purchaseLineAmount(qty,price){return purchaseMoneyRound(Math.max(0,Number(qty)||0)*Math.max(0,Number(price)||0));}
 function updatePurchaseInvoicePreview(){
   const rows=readPurchaseInvoiceLines();
-  const total=rows.reduce((n,r)=>n+(r.qty>0&&r.price>0?r.qty*r.price:0),0);
+  const total=purchaseMoneyRound(rows.reduce((n,r)=>n+(r.qty>0&&r.price>0?purchaseLineAmount(r.qty,r.price):0),0));
   const fullBtn=document.getElementById('purFullPaidBtn');
   const paidInput=document.getElementById('purPaid');
-  let paid=Number(paidInput?.value||0);
+  let paid=purchaseMoneyRound(Number(paidInput?.value||0));
   if(fullBtn?.classList.contains('active')){paid=total;if(paidInput)paidInput.value=total>0?String(total):'';}
   paid=Math.max(0,Math.min(total,paid));
-  const remaining=Math.max(0,total-paid);
+  const remaining=purchaseMoneyRound(Math.max(0,total-paid));
   const set=(id,val)=>{const e=document.getElementById(id);if(e)e.textContent=fmt(val);};
   set('purTotalPreview',total);set('purPaidPreview',paid);set('purRemainingPreview',remaining);
   const st=document.getElementById('purPaymentStatus');if(st)st.textContent=fullBtn?.classList.contains('active')?'مدفوع بالكامل':(remaining>0?'آجل / جزئي':'مدفوع بالكامل');
@@ -9197,6 +9199,26 @@ function getPurchaseBatchReturnTotal(lines){
 }
 function getPurchaseBatchNetTotal(lines){
   return money((lines||[]).reduce((n,p)=>n+getPurchaseLineNet(p),0));
+}
+// مصدر الحقيقة لحالة السداد: بيانات الفاتورة نفسها أولاً، ثم سجل الدين القديم.
+function getPurchaseBatchPaymentState(lines,linkedDebt=null){
+  const batch=lines||[];
+  const total=getPurchaseBatchNetTotal(batch);
+  const first=batch[0]||{};
+  const hasInvoiceState=batch.some(p=>p.invoiceRemaining!=null||p.invoicePaid!=null||p.remaining!=null||p.paid!=null);
+  let remaining;
+  if(first.invoiceRemaining!=null && Number.isFinite(Number(first.invoiceRemaining))){
+    remaining=Math.max(0,Number(first.invoiceRemaining));
+  }else if(batch.some(p=>p.remaining!=null)){
+    // remaining is stored per line; invoiceRemaining is preferred because it is batch-level.
+    remaining=Math.max(0,batch.reduce((n,p)=>n+Math.max(0,Number(p.remaining)||0),0));
+  }else if(batch.some(p=>p.paid!=null)){
+    remaining=Math.max(0,total-batch.reduce((n,p)=>n+Math.max(0,Number(p.paid)||0),0));
+  }else if(linkedDebt){
+    remaining=getDebtRemaining(linkedDebt);
+  }else remaining=total;
+  remaining=Math.min(total,remaining);
+  return {total,remaining,paid:Math.max(0,total-remaining),hasInvoiceState};
 }
 function getPurchaseBatchNetQty(lines){
   return money((lines||[]).reduce((n,p)=>n+getPurchaseLineReturnableQty(p),0));
@@ -9483,11 +9505,11 @@ function addPurchase(){
   const valid=rows.filter(r=>r.productId||r.qty||r.price);
   if(!valid.length)return showToast('أضف صنفًا واحدًا على الأقل','warning');
   if(valid.some(r=>!r.productId||r.qty<=0||r.price<=0))return showToast('أكمل الصنف والكمية وسعر الشراء لكل سطر','warning');
-  const total=valid.reduce((n,r)=>n+r.qty*r.price,0);
-  let paid=Number(document.getElementById('purPaid')?.value||0);
+  const total=purchaseMoneyRound(valid.reduce((n,r)=>n+purchaseLineAmount(r.qty,r.price),0));
+  let paid=purchaseMoneyRound(Number(document.getElementById('purPaid')?.value||0));
   if(paid<0)paid=0;
   if(paid>total+0.0001)return showToast('المبلغ المدفوع أكبر من إجمالي الفاتورة','warning');
-  const remaining=Math.max(0,total-paid);
+  const remaining=purchaseMoneyRound(Math.max(0,total-paid));
   const date=document.getElementById('purDate')?.value||today();
   const supplierId=document.getElementById('purSupplier')?.value||'';
   const suppliers=Store.get('suppliers')||[];
@@ -9502,13 +9524,14 @@ function addPurchase(){
     valid.forEach((r)=>{
       const product=(Store.get('products')||[]).find(p=>String(p.id)===String(r.productId));
       if(!product)throw new Error('PRODUCT_NOT_FOUND');
-      const lineTotal=r.qty*r.price;
-      const linePaid=total>0?paid*(lineTotal/total):0;
-      const lineRemaining=Math.max(0,lineTotal-linePaid);
+      const lineTotal=purchaseLineAmount(r.qty,r.price);
+      const linePaid=total>0?purchaseMoneyRound(paid*(lineTotal/total)):0;
+      const lineRemaining=purchaseMoneyRound(Math.max(0,lineTotal-linePaid));
       const oldQty=Number(product.qty||0);
       const oldPurchasePrice=Number(product.purchase||0);
       const newQty=oldQty+r.qty;
-      const avgPurchasePrice=newQty>0?((oldQty*oldPurchasePrice)+(r.qty*r.price))/newQty:r.price;
+      const effectiveUnitCost=r.qty>0?lineTotal/r.qty:r.price;
+      const avgPurchasePrice=newQty>0?((oldQty*oldPurchasePrice)+(r.qty*effectiveUnitCost))/newQty:effectiveUnitCost;
       Store.update('products',product.id,{qty:newQty,purchase:avgPurchasePrice});
       Store.add('purchases',{
         purchaseBatchId,invoiceNo,invoiceSeq,date,productId:product.id,productName:product.name,qty:r.qty,price:r.price,total:lineTotal,
@@ -9596,8 +9619,9 @@ function renderPurchasesTable(){
     const total=getPurchaseBatchNetTotal(lines);
     const initialPaid=lines.reduce((n,p)=>n+Math.max(0,Number(p.paid||0)),0);
     const linkedDebt=(Store.get('debts')||[]).find(d=>d.source==='purchase'&&d.type==='علينا'&&String(d.purchaseBatchId||'')===String(first.purchaseBatchId||''));
-    const debtRemaining=linkedDebt?getDebtRemaining(linkedDebt):Math.max(0,total-Math.min(total,initialPaid));
-    const totalPaid=Math.max(0,total-debtRemaining);
+    const paymentState=getPurchaseBatchPaymentState(lines,linkedDebt);
+    const debtRemaining=paymentState.remaining;
+    const totalPaid=paymentState.paid;
     const statusClass=debtRemaining<=0.005?'paid':(totalPaid>0?'partial':'due');
     const statusText=debtRemaining<=0.005?'مدفوع بالكامل':(totalPaid>0?'مدفوع جزئي':'آجل');
     const pid=String(first.id||'').replace(/'/g,"\\'");
@@ -11375,10 +11399,11 @@ function openPurchaseInvoicePayment(purchaseId){
   if(!purchase)return showToast('الفاتورة غير موجودة','error');
   const debt=(Store.get('debts')||[]).find(d=>d.source==='purchase'&&d.type==='علينا'&&String(d.purchaseBatchId||'')===String(purchase.purchaseBatchId||''));
   if(!debt)return showToast('لا يوجد حساب آجل مرتبط بهذه الفاتورة','warning');
-  const remaining=getDebtRemaining(debt);
-  if(remaining<=0)return showToast('الفاتورة مسددة بالكامل','info');
-  const supplierName=purchase.supplierName||debt.person||'المورد';
   const batchLines=(Store.get('purchases')||[]).filter(p=>String(p.purchaseBatchId||'')===String(purchase.purchaseBatchId||''));
+  const paymentState=getPurchaseBatchPaymentState(batchLines,debt);
+  const remaining=paymentState.remaining;
+  if(remaining<=0.005)return showToast('الفاتورة مسددة بالكامل','info');
+  const supplierName=purchase.supplierName||debt.person||'المورد';
   const invoiceTotal=batchLines.reduce((n,p)=>n+Number(p.total||0),0);
   openModal(`<div class="modal-header"><h2>💳 سداد فاتورة الشراء</h2><button class="modal-close" onclick="closeModal()">&times;</button></div>
     <div class="group-payment-summary">
@@ -11396,16 +11421,17 @@ function confirmPurchaseInvoicePayment(purchaseId){
   if(!purchase)return showToast('الفاتورة غير موجودة','error');
   const debt=(Store.get('debts')||[]).find(d=>d.source==='purchase'&&d.type==='علينا'&&String(d.purchaseBatchId||'')===String(purchase.purchaseBatchId||''));
   if(!debt)return showToast('لا يوجد حساب آجل مرتبط بهذه الفاتورة','warning');
-  const remaining=getDebtRemaining(debt);
+  const batchForDebt=(Store.get('purchases')||[]).filter(p=>String(p.purchaseBatchId||'')===String(purchase.purchaseBatchId||''));
+  const paymentStateBefore=getPurchaseBatchPaymentState(batchForDebt,debt);
+  const remaining=paymentStateBefore.remaining;
   const amount=Number(document.getElementById('purchaseInvoicePayAmount')?.value)||0;
   if(amount<=0)return showToast('أدخل مبلغ السداد','warning');
   if(amount>remaining+0.0001)return showToast(`مبلغ السداد لا يمكن أن يتجاوز متبقي الفاتورة (${fmt(remaining)})`,'warning');
 
   const now=cairoDateTimeISO();
   const history=Array.isArray(debt.paymentHistory)?debt.paymentHistory.slice():[];
-  const paidBefore=Math.max(0,Number(debt.paidAmount||0));
-  const batchForDebt=(Store.get('purchases')||[]).filter(p=>String(p.purchaseBatchId||'')===String(purchase.purchaseBatchId||''));
   const netInvoiceTotal=getPurchaseBatchNetTotal(batchForDebt);
+  const paidBefore=paymentStateBefore.paid;
   const paidAfter=Math.min(netInvoiceTotal,paidBefore+amount);
   const groupId='SUPINV-'+Date.now()+'-'+Math.random().toString(36).slice(2,7);
   history.push({amount,date:now,type:paidAfter>=netInvoiceTotal-0.0001?'full':'partial',groupId,source:'purchase_invoice'});
@@ -13039,11 +13065,58 @@ async function migrateTahinaJarProducts(){
   if(saved) localStorage.setItem(FLAG,'1');
 }
 
+async function matgaryRepairPurchaseInvoices77And82(){
+  const FLAG='bm_purchase_invoice_fix_77_82_v1';
+  if(localStorage.getItem(FLAG)==='1')return;
+  const all=Store.get('purchases')||[];
+  const targets={
+    77:{total:895,expected:[{qty:4.5,price:122.222},{qty:2,price:35},{qty:2,price:35},{qty:2,price:35},{qty:12,price:6},{qty:9,price:7}]},
+    82:{total:670,expected:[{qty:4.5,price:122.222},{qty:20,price:6}]}
+  };
+  let fixedAny=false,allMatched=true;
+  const money2=n=>Math.round((Number(n)||0)*100)/100;
+  for(const [seqStr,target] of Object.entries(targets)){
+    const seq=Number(seqStr);
+    const group=all.filter(p=>Number(p.invoiceSeq||String(p.invoiceNo||'').replace(/^PUR-/i,''))===seq);
+    if(!group.length){allMatched=false;continue;}
+    const batch=String(group[0].purchaseBatchId||group[0].id||'');
+    const batchLines=all.filter(p=>String(p.purchaseBatchId||p.id||'')===batch);
+    const unmatched=batchLines.slice();
+    const matches=batchLines.length===target.expected.length && target.expected.every(e=>{const i=unmatched.findIndex(p=>Math.abs(Number(p.qty||0)-e.qty)<0.0001 && Math.abs(Number(p.price||0)-e.price)<0.01);if(i<0)return false;unmatched.splice(i,1);return true;});
+    if(!matches){allMatched=false;console.warn('فاتورة شراء لم تطابق بيانات الإصلاح المتوقع، لم يتم تعديلها:',seq);continue;}
+    let calc=0;
+    batchLines.forEach(line=>{line.total=money2((Number(line.qty)||0)*(Number(line.price)||0));calc+=line.total;});
+    // تصحيح إجمالي الفاتورة بناءً على الأصناف والكميات والأسعار المعتمدة في الصور.
+    const total=target.total;
+    let distributed=0;
+    batchLines.forEach((line,index)=>{
+      const paidShare=index===batchLines.length-1?money2(total-distributed):money2(total*(line.total/total));
+      distributed+=paidShare;
+      line.invoiceTotal=total;
+      line.invoicePaid=total;
+      line.invoiceRemaining=0;
+      line.paid=paidShare;
+      line.remaining=0;
+      line.paymentMethod='cash';
+    });
+    // Ensure sum of paid shares is exact after rounding.
+    if(batchLines.length){batchLines[batchLines.length-1].paid=money2(total-batchLines.slice(0,-1).reduce((n,l)=>n+(Number(l.paid)||0),0));}
+    fixedAny=true;
+    // تحديث أي سجل دين مرتبط بنفس دفعة الشراء، دون إنشاء دين جديد.
+    const debts=Store.get('debts')||[];
+    debts.forEach(d=>{if(d.source==='purchase'&&String(d.purchaseBatchId||'')===batch){d.amount=total;d.purchaseTotal=total;d.paidAmount=total;d.paid=true;d.remaining=0;d.updatedAt=new Date().toISOString();}});
+    Store.set('debts',debts);
+  }
+  if(fixedAny)Store.set('purchases',all);
+  if(allMatched){localStorage.setItem(FLAG,'1');console.info('تم تصحيح فاتورتي الشراء 77 و82: 895 و670 جنيه.');}
+}
+
 window.addEventListener('DOMContentLoaded', async () => {
   applyAppTheme();
   applyAppIdentity();
   try { await initIndexedDBStore(); } catch (e) { console.warn('IndexedDB init:', e); }
   await applyBundledOriginalDataOnce();
+  await matgaryRepairPurchaseInvoices77And82();
   await migrateExistingProductImages();
   await migrateTahinaJarProducts();
   const user = Store.getUser();
