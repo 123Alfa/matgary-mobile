@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'matgary-v1.8.22';
+const CACHE_VERSION = 'matgary-v1.8.65';
 const CACHE_NAME = CACHE_VERSION;
 
 const CORE_ASSETS = [
@@ -51,10 +51,10 @@ self.addEventListener('fetch', event => {
 
   if (url.origin !== location.origin) return;
 
-  // صفحات HTML: Network First
-  if (req.headers.get('accept')?.includes('text/html')) {
+  // صفحات HTML و version.json: Network First
+  if (req.headers.get('accept')?.includes('text/html') || url.pathname.endsWith('/version.json')) {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'no-store' })
         .then(res => {
           const copy = res.clone();
 
@@ -66,7 +66,7 @@ self.addEventListener('fetch', event => {
         .catch(() =>
           caches.match(req)
             .then(cached =>
-              cached || caches.match('./index.html')
+              cached || (url.pathname.endsWith('/version.json') ? Response.error() : caches.match('./index.html'))
             )
         )
     );
