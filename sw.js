@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'matgary-v1.8.65';
+const CACHE_VERSION = 'matgary-v1.8.66';
 const CACHE_NAME = CACHE_VERSION;
 
 const CORE_ASSETS = [
